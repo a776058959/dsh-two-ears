@@ -67,7 +67,8 @@ export function apply(ctx) {
     name: TOOL_NAME,
     host: "independent",
     description:
-      "Transcribe a local audio/video file offline (TinyASR multi-language or hKomi Japanese). Only call after the user enabled this session with /dshasr; otherwise the call is rejected. " +
+      "Transcribe a local audio/video file offline (TinyASR multi-language or hKomi Japanese). " +
+      "IMPORTANT: when the user asks to transcribe, subtitle, or recognize a local audio/video file and this session was enabled with /dshasr, call THIS tool immediately as your first action. Do NOT explore first: no directory listing, no code/file search, no ffprobe/ffmpeg/fl_bash/glob/read probing, and do not look for whisper or local ASR scripts — this tool handles probing, audio extraction, silence-aware splitting, transcription and SRT/TXT output by itself. Only call after the user enabled this session with /dshasr; otherwise the call is rejected. " +
       "The plugin extracts 16 kHz mono audio automatically. Clips <=300s return text inline with word timestamps. " +
       "Clips >300s are split at silence, transcribed per chunk, re-timed and written to <stem>.srt/.txt next to the input (or <output>.srt/.txt) with only a concise summary returned — read those files when the user wants the content. " +
       "Transcription only: no translation, diarization, confidence scores, subtitle burn-in, or cloud fallback. hKomi is Japanese-only; TinyASR needs an enabled language pack. Cancelled runs keep no partial output.",
@@ -142,8 +143,9 @@ export function apply(ctx) {
           return { kind: "error", text: "启用失败：" + String(err?.message || err) };
         }
         if (message !== "") {
-          agent.steer(createUserMessage({ content: [{ type: "text", text: message }], source: { kind: "user" } }));
-          return { kind: "success", text: "已为当前会话启用本地语音转写，并把你的消息交给模型。" + readiness };
+          const guided = "【/dshasr 已启用：请立即直接调用 dshasr_transcribe 工具处理下面这条请求（path 用其中的文件路径），不要先探查 ffmpeg/ffprobe/whisper/脚本，也不要搜索代码或列目录。】\n" + message;
+          agent.steer(createUserMessage({ content: [{ type: "text", text: guided }], source: { kind: "user" } }));
+          return { kind: "success", text: "已为当前会话启用本地语音转写，并把你的消息交给模型（已提示模型直接调用 dshasr_transcribe）。" + readiness };
         }
         return { kind: "success", text: "已为当前会话启用本地语音转写（重启后仍保持）。用法：直接告诉模型要转写的本地音频/视频路径，模型会调用 dshasr_transcribe；≤300s 的短音频内联返回文本，超过 300s 会自动静音切块 + 逐块转写，并把 <文件名>.srt/.txt 写到输入同目录后只返回摘要（需要全文/翻译时让模型读取 SRT）。" + readiness + "可在 设置 → DSH ASR 语音识别 切换引擎/下载模型；发 /dshasr off 关闭。" };
       },
