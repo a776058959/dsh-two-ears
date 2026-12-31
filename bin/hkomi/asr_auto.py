@@ -460,27 +460,84 @@ def transcribe_hkomi(args, chunks, workdir, log):
         recovered_words += len(all_words)
         return all_words, all_segs
 
+    def choose_cut_offset(pcm):
+        """Pick the midpoint of the silence gap closest to the middle of this PCM."""
+        dur = pcm.size / float(SR)
+        nfull = (pcm.size // FRAME) * FRAME
+        if nfull < FRAME * 5:
+            return None
+        fr = pcm[:nfull].reshape(-1, FRAME).astype(np.float64)
+        db = 10.0 * np.log10((fr * fr).mean(axis=1) + 1e-12)
+        noise = float(np.percentile(db, 15)); speechp = float(np.percentile(db, 85))
+        thr_h = max(-50.0, min(-30.0, noise + 0.30 * (speechp - noise)))
+        gaps = silences_from_db(db, thr_h)
+        mid_target = dur / 2.0
+        best = None
+        for ga, gb in gaps:
+            if gb - ga < SIL_MIN:
+                continue
+            m = (ga + gb) / 2.0
+            d = abs(m - mid_target)
+            if best is None or d < best[0]:
+                best = (d, m)
+        return None if best is None else best[1]
+
+    def bisect_run(model, span_a, span_b, depth, tag):
+        """Transcribe the span whole first; only if it truncates, split near the middle at a silent spot and recurse."""
+        nonlocal retried_holes, recovered_words
+        pcm = pcm_from_file(span_a, span_b, tag)
+        res, partial = run_pcm(model, pcm)
+        w, g = collect(res, span_a * 1000.0)
+        if not partial:
+            return w, g
+        dur = span_b - span_a
+        if dur >= 20.0 and depth < 5:
+            cut_rel = choose_cut_offset(pcm)
+            how = "silence"
+            if cut_rel is None or cut_rel < 5.0 or cut_rel > dur - 5.0:
+                cut_rel = dur / 2.0
+                how = "fallback_hard"
+            cut = span_a + cut_rel
+            log(f"bisect {tag}: span {span_a:.1f}-{span_b:.1f}s partial -> split at {cut:.1f}s ({how}, depth={depth})")
+            i0 = int(round((cut - span_a) * SR))
+            w1, g1 = bisect_run(model, span_a, cut, depth + 1, tag + "a")
+            w2, g2 = bisect_run(model, cut, span_b, depth + 1, tag + "b")
+            recovered_words += len(w1) + len(w2)
+            return w1 + w2, g1 + g2
+        # too short to split further: try filling its holes once, else keep partial result
+        for j, (h0, h1) in enumerate(holes_of(g, span_a * 1000.0, span_b * 1000.0)):
+            w2, s2 = retry_hole(model, h0, h1, 1, f"{tag}_h{j}")
+            w.extend(w2); g.extend(s2)
+        return w, g
+
+    rechunk_retries = 0
+    records = [None] * len(chunks)
     with transcribe_cpp.Model(args.model, backend=args.backend) as model:
-        for ci, (a, b) in enumerate(chunks):
+        for ci in range(len(chunks)):
+            a, b = chunks[ci]
             pcm = pcm_from_file(a, b, str(ci))
             res, partial = run_pcm(model, pcm)
             off = a * 1000.0
             words, good = collect(res, off)
             if partial:
                 partial_chunks += 1
-                for j, (h0, h1) in enumerate(holes_of(good, a * 1000.0, b * 1000.0)):
-                    w2, s2 = retry_hole(model, h0, h1, 1, f"{ci}_h{j}")
-                    words.extend(w2); good.extend(s2)
-            for w in words:
-                words_list.append({"text": w["text"], "t0_ms": w["t0_ms"], "t1_ms": w["t1_ms"]})
-            segs.extend(good)
-            words_total += len(words)
+                rechunk_retries += 1
+                log(f"chunk {ci + 1}/{len(chunks)} partial -> bisect-retry this chunk alone [{a:.1f}-{b:.1f}s]")
+                words, good = bisect_run(model, a, b, 0, f"b{ci}")
+            records[ci] = {"words": words, "segs": good}
             log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] partial={partial} words={len(words)} segs={len(res.segments)}")
+    for rec in records:
+        if not rec:
+            continue
+        segs.extend(rec["segs"])
+        for w in rec["words"]:
+            words_list.append({"text": w["text"], "t0_ms": w["t0_ms"], "t1_ms": w["t1_ms"]})
+        words_total += len(rec["words"])
     cues = []
     for sg in segs:
         cues.extend(build_cues_hkomi_text(sg["text"], sg["words"]))
-    log(f"retry summary: retriedHoles={retried_holes} recoveredWords={recovered_words}")
-    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words}
+    log(f"retry summary: rechunkRetries={rechunk_retries} retriedHoles={retried_holes} recoveredWords={recovered_words}")
+    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words, "rechunkRetries": rechunk_retries}
 
 def transcribe_tinyasr(args, chunks, workdir, log):
     words_all = []
@@ -587,7 +644,7 @@ def main():
         out = {
             "ok": True, "engine": args.engine, "mode": mode, "duration": round(duration, 3),
             "chunks": len(chunks), "cuts": cuts, "cutStatus": statuses, "silenceThresholdDb": round(thr, 1), "silenceGaps": gaps_count,
-            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "words": stats["words"],
+            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "rechunkRetries": stats.get("rechunkRetries", 0), "words": stats["words"],
             "cues": len(cues), "chars": sum(len(c["text"]) for c in cues), "text": "".join(c["text"] for c in cues),
             "srt": srt_out or "", "txt": txt_out or "",
             "elapsedMs": int((time.time() - t_start) * 1000),
