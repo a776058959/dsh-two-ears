@@ -58,7 +58,7 @@ node test/core.test.mjs
 
 设置 → 「DSH ASR 语音识别」→ hKomi 引擎页底部有「ASMR 防复读补写（ONNX W8）」条目：可下载（约 623 MB，走 hf-mirror，失败回退 huggingface.co）、删除，并有补写开关。
 
-- **开关打开（混合流程）**：hKomi 正常段保留词级时间戳；hKomi 发生复读/512-token 截断时，保留已有结果，只把丢失的缺口按静音切点切成 ≤12 秒小段，用 ASMR ONNX 模型（lycs-selling-doors/cohere-transcribe-2.0-nano-ja-galgame-asmr，W8A32）在 CPU 上补写，解码时使用 no_repeat_ngram_size=5 防止复读。
+- **开关打开（v0.6.1：ASMR 全文 + hKomi 时间骨架）**：ASMR ONNX 模型在 CPU 上转写全片文本；hKomi 照常跑并保留词级时间戳，ASMR 的句子按文本相似度对齐到 hKomi 对应句/词的时间锚点（本机实测 477 句中 357 句可锚定），hKomi 没识别到的句子按相邻锚点插值保序。hKomi 正常段的复读/截断不再影响最终文本。
 - **开关关闭（纯 hKomi）**：截断缺口由 hKomi 自己按静音切点切成 ≤45 秒小段重转（缺口补转，历史实测最全）。
 
 实现：`bin/hkomi/asmr_hybrid.py`（纯 numpy 特征提取 + onnxruntime 贪心解码 + n-gram 屏蔽）；onnxruntime 运行时随插件放在 `bin/asmr/pylib`（CPU）；ASMR 权重按需下载到 `$DSH_HOME/dshasr/asmr/`，不进仓库。权重许可：GPL-3.0 + 非商用（见源模型仓库）。

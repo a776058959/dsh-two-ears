@@ -304,6 +304,16 @@ class AsmrRepair:
             gen.append(nxt); seq.append(nxt); cur = np.array([[nxt]], dtype=np.int64)
         return self._decode(gen)
 
+    def transcribe_with_times(self, pcm, no_repeat=5, max_new=512):
+        pcm = np.asarray(pcm, dtype=np.float32)
+        out = []; pos = 0
+        for ch in _split_chunks(pcm):
+            n = len(ch)
+            t = self._gen(ch, no_repeat=no_repeat, max_new=max_new)
+            out.append((pos / float(SR), (pos + n) / float(SR), t))
+            pos += n
+        return out
+
     def transcribe_pcm(self, pcm, no_repeat=5, max_new=512):
         parts = []
         for ch in _split_chunks(np.asarray(pcm, dtype=np.float32)):

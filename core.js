@@ -527,8 +527,8 @@ export function createTinyAsr(opts = {}) {
     if (parsed.retriedHoles) {
       lines.push("缺口补转：截断缺口按静音切点再切小段重转 " + parsed.retriedHoles + " 处，找回 " + (parsed.recoveredWords || 0) + " 词（按绝对偏移回填，不改动原有字幕时间轴）");
     }
-    if (parsed.asmrRepairs) {
-      lines.push("ASMR 防复读补写：修补截断缺口 " + parsed.asmrRepairs + " 处，补回 " + (parsed.asmrWords || 0) + " 段文本（时间轴按静音小段对齐）");
+    if (parsed.asmrFull) {
+      lines.push("ASMR 全文转写 + hKomi 时间轴：共 " + (parsed.asmrFull.cues || 0) + " 句，其中 " + (parsed.asmrFull.anchored || 0) + " 句锚定到 hKomi 词级时间，其余按相邻锚点/粗时间插值");
     }
     lines.push("已写入文件：");
     lines.push("  SRT: " + parsed.srt);

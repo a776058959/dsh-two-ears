@@ -363,6 +363,155 @@ def plan_chunks(duration, gaps, max_chunk):
         chunks.append((prev, duration))
     return chunks, cuts, statuses
 
+
+# ───── ASMR 全文 + hKomi 时间骨架对齐 (v0.6.1) ─────
+_ASMR_INTERJ = set("はぁふーんっちゅるぷくぱぴぺぽあいうえおー…、。,.!?！？ 　\n「」ぅゅょ")
+
+def asmr_pieces(text):
+    t = text.strip().strip(".… 　")
+    for sep in ("...", "…"):
+        t = t.replace(sep, "\n")
+    out = []
+    for line in t.split("\n"):
+        line = line.strip().strip("、 ")
+        if not line:
+            continue
+        cur = ""
+        for ch in line:
+            cur += ch
+            if ch in "。？！?!":
+                out.append(cur.strip()); cur = ""
+        if cur.strip():
+            out.append(cur.strip())
+    return [p for p in out if any(ch not in _ASMR_INTERJ for ch in p)]
+
+def _align_norm(s):
+    import unicodedata, re as _re
+    t = unicodedata.normalize("NFKC", s)
+    t = "".join(ch for ch in t if not (ch.isspace() or unicodedata.category(ch)[0] in "PS"))
+    return "".join(chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c for c in t)
+
+def _align_grams(t):
+    m = {}
+    if len(t) == 1:
+        return {t: 1}
+    for i in range(len(t) - 1):
+        k = t[i:i + 2]; m[k] = m.get(k, 0) + 1
+    return m
+
+def _align_dice(a, b):
+    if not a or not b:
+        return 0.0
+    inter = sum(min(v, b[k]) for k, v in a.items() if k in b)
+    return 2.0 * inter / (sum(a.values()) + sum(b.values()))
+
+def align_asmr_to_hk(hk_cues, asmr_sents, log):
+    """hk_cues: [{t0_ms,t1_ms,text}] (词级时间); asmr_sents: [{text,a,e}] (ASMR 粗时间, 秒).
+    返回 (aligned_cues, anchored_count, total_count)."""
+    hk = []; asent = []
+    for c in hk_cues:
+        ns = _align_norm(c["text"])
+        hk.append({"a": c["t0_ms"] / 1000.0, "e": c["t1_ms"] / 1000.0, "text": c["text"], "ns": ns, "ng": _align_grams(ns)})
+    for c in asmr_sents:
+        ns = _align_norm(c["text"])
+        if not ns:
+            continue
+        asent.append({"a": c["a"], "e": c["e"], "text": c["text"], "ns": ns, "ng": _align_grams(ns)})
+    n = len(hk); m = len(asent)
+    if n == 0 or m == 0:
+        return ([{"t0_ms": c["a"] * 1000.0, "t1_ms": c["e"] * 1000.0, "text": c["text"]} for c in asent], 0, len(asent))
+    NEG = -1e18
+    dp = [[NEG] * (m + 1) for _ in range(n + 1)]
+    bt = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1): dp[i][0] = -0.5 * i
+    for j in range(m + 1): dp[0][j] = -0.5 * j
+    for i in range(1, n + 1):
+        hi = hk[i - 1]
+        for j in range(1, m + 1):
+            aj = asent[j - 1]
+            best = dp[i - 1][j] - 0.5; b = 1
+            if dp[i][j - 1] - 0.5 > best:
+                best = dp[i][j - 1] - 0.5; b = 2
+            dt = abs(hi["a"] - aj["a"])
+            if dt <= 50:
+                d = _align_dice(hi["ng"], aj["ng"])
+                sc = 20.0 * d - 0.035 * dt + 1.0 if d >= 0.30 else None
+                if sc is not None and dp[i - 1][j - 1] + sc > best:
+                    best = dp[i - 1][j - 1] + sc; b = 3
+            dp[i][j] = best; bt[i][j] = b
+    i = n; j = m; pairs = []
+    while i > 0 and j > 0:
+        b = bt[i][j]
+        if b == 3:
+            pairs.append((i - 1, j - 1)); i -= 1; j -= 1
+        elif b == 1:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    mpair = {aj: hi for hi, aj in pairs}
+    starts = [0.0] * m; ends = [0.0] * m; assigned = [False] * m
+    clen = lambda q: max(1, len(asent[q]["text"]))
+    for hi, aj in pairs:
+        if assigned[aj]:
+            continue
+        best_end = aj
+        maxk = aj
+        while maxk + 1 < m and (maxk + 1) not in mpair:
+            maxk += 1
+        cand = asent[aj]["ns"]; hn = hk[hi]["ns"]
+        for k in range(aj + 1, min(maxk, aj + 5) + 1):
+            cand += asent[k]["ns"]
+            if len(cand) > len(hn) * 1.08:
+                break
+            d = _align_dice(_align_grams(cand), hk[hi]["ng"])
+            ratio = min(len(cand), len(hn)) / float(max(len(cand), len(hn)))
+            if d >= 0.66 and ratio >= 0.70:
+                best_end = k
+        group = list(range(aj, best_end + 1))
+        tot = sum(clen(k) for k in group)
+        acc = hk[hi]["a"]; span = hk[hi]["e"] - hk[hi]["a"]
+        for k in group:
+            w = span * clen(k) / float(tot)
+            starts[k] = acc; acc += w; ends[k] = acc; assigned[k] = True
+    for q in range(m):
+        if not assigned[q]:
+            starts[q] = asent[q]["a"]; ends[q] = asent[q]["e"]
+    prev_end = 0.0; min_dur = 0.25
+    for q in range(m):
+        st = starts[q]
+        if st < prev_end + 0.001:
+            st = prev_end + 0.001
+        en = max(ends[q], st + min_dur)
+        starts[q] = st; ends[q] = en; prev_end = en
+    anchored = sum(1 for x in assigned if x)
+    cues = [{"t0_ms": starts[q] * 1000.0, "t1_ms": ends[q] * 1000.0, "text": asent[q]["text"]} for q in range(m)]
+    log(f"ASMR align: sentences={m} hkCues={n} dpPairs={len(pairs)} anchored={anchored}/{m}")
+    return cues, anchored, m
+
+def asmr_full_transcribe(args, workdir, asmr_engine, hk_cues, log):
+    dur = ffprobe_duration(args.ffprobe, args.input)
+    pcmf = os.path.join(workdir, "asmr_full.f32")
+    decode_chunk(args.ffmpeg, args.input, 0.0, dur, "f32le", pcmf)
+    pcm = np.fromfile(pcmf, dtype="<f4").astype(np.float32)
+    try:
+        os.remove(pcmf)
+    except OSError:
+        pass
+    log(f"ASMR full transcription: {len(pcm) / float(SR):.1f}s audio")
+    chunks = asmr_engine.transcribe_with_times(pcm, no_repeat=5, max_new=512)
+    sents = []
+    for (c0, c1, text) in chunks:
+        ps = asmr_pieces(text)
+        if not ps:
+            continue
+        tot = sum(max(1, len(p)) for p in ps); cur = c0; span = c1 - c0
+        for p in ps:
+            w = span * max(1, len(p)) / float(tot)
+            sents.append({"text": p, "a": cur, "e": cur + w}); cur += w
+    log(f"ASMR full: chunks={len(chunks)} sentences={len(sents)}")
+    return align_asmr_to_hk(hk_cues, sents, log)
+
 def transcribe_hkomi(args, chunks, workdir, log):
     import transcribe_cpp
     segs = []
@@ -603,17 +752,11 @@ def transcribe_hkomi(args, chunks, workdir, log):
             if partial:
                 partial_chunks += 1
                 holes = holes_of(good, a * 1000.0, b * 1000.0)
-                if asmr_engine is not None:
-                    log(f"chunk {ci + 1}/{len(chunks)} partial -> ASMR repair {len(holes)} hole(s) [{a:.1f}-{b:.1f}s]")
-                    for j, (h0, h1) in enumerate(holes):
-                        w2, s2 = asmr_repair_hole(h0, h1, f"a{ci}_{j}")
-                        words.extend(w2); good.extend(s2)
-                else:
-                    rechunk_retries += 0
-                    log(f"chunk {ci + 1}/{len(chunks)} partial -> hKomi gap retry {len(holes)} hole(s) [{a:.1f}-{b:.1f}s]")
-                    for j, (h0, h1) in enumerate(holes):
-                        w2, s2 = retry_hole(model, h0, h1, 1, f"h{ci}_{j}")
-                        words.extend(w2); good.extend(s2)
+                rechunk_retries += 0
+                log(f"chunk {ci + 1}/{len(chunks)} partial -> hKomi gap retry {len(holes)} hole(s) [{a:.1f}-{b:.1f}s]")
+                for j, (h0, h1) in enumerate(holes):
+                    w2, s2 = retry_hole(model, h0, h1, 1, f"h{ci}_{j}")
+                    words.extend(w2); good.extend(s2)
             records[ci] = {"words": words, "segs": good}
             log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] partial={partial} words={len(words)} segs={len(res.segments)}")
     for rec in records:
@@ -626,8 +769,16 @@ def transcribe_hkomi(args, chunks, workdir, log):
     cues = []
     for sg in segs:
         cues.extend(build_cues_hkomi_text(sg["text"], sg["words"]))
-    log(f"retry summary: rechunkRetries={rechunk_retries} retriedHoles={retried_holes} recoveredWords={recovered_words}")
-    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words, "rechunkRetries": rechunk_retries, "asmrRepairs": asmr_repairs, "asmrWords": asmr_words}
+    asmr_full = None
+    if asmr_engine is not None:
+        try:
+            acues, a_anch, a_tot = asmr_full_transcribe(args, workdir, asmr_engine, cues, log)
+            cues = acues
+            asmr_full = {"cues": a_tot, "anchored": a_anch}
+        except Exception as e:
+            log("ASMR full failed, keep hKomi cues: " + str(e)[:200])
+    log(f"retry summary: rechunkRetries={rechunk_retries} retriedHoles={retried_holes} recoveredWords={recovered_words} asmrFull={asmr_full}")
+    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words, "rechunkRetries": rechunk_retries, "asmrRepairs": asmr_repairs, "asmrWords": asmr_words, "asmrFull": asmr_full}
 
 def transcribe_tinyasr(args, chunks, workdir, log):
     words_all = []
@@ -737,7 +888,7 @@ def main():
         out = {
             "ok": True, "engine": args.engine, "mode": mode, "duration": round(duration, 3),
             "chunks": len(chunks), "cuts": cuts, "cutStatus": statuses, "silenceThresholdDb": round(thr, 1), "silenceGaps": gaps_count,
-            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "rechunkRetries": stats.get("rechunkRetries", 0), "asmrRepairs": stats.get("asmrRepairs", 0), "asmrWords": stats.get("asmrWords", 0), "words": stats["words"],
+            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "rechunkRetries": stats.get("rechunkRetries", 0), "asmrRepairs": stats.get("asmrRepairs", 0), "asmrWords": stats.get("asmrWords", 0), "asmrFull": stats.get("asmrFull"), "words": stats["words"],
             "cues": len(cues), "chars": sum(len(c["text"]) for c in cues), "text": "".join(c["text"] for c in cues),
             "srt": srt_out or "", "txt": txt_out or "",
             "elapsedMs": int((time.time() - t_start) * 1000),

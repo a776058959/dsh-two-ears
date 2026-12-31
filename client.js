@@ -222,7 +222,7 @@ window.__ModuleLoader__.load({
               h("div", { className: "tas-main" },
                 h("div", { className: "tas-name" }, am.name || "ASMR 防复读补写（ONNX W8）", h("span", { className: "tas-code" }, "asmr-repair")),
                 h("div", { className: "tas-sub" }, (am.desc || "") + " · 约 " + (am.sizeMB || 623) + " MB · onnxruntime " + (am.runtimeAvailable ? "已随插件提供" : "缺失")),
-                h("div", { className: "tas-sub" }, "作为 hKomi 的可选补写：开关打开 = hKomi 词级时间轴 + ASMR（no_repeat_ngram_size=5）补写复读/截断缺口；开关关闭 = 仅用 hKomi 缺口按静音切小段重转。"),
+                h("div", { className: "tas-sub" }, "开关打开 = ASMR 全文转写（no_repeat_ngram_size=5 防复读）+ hKomi 词级时间轴对齐（无锚点句插值）；开关关闭 = hKomi 自己补转缺口（按静音切小段）。"),
                 am.error ? h("div", { className: "tas-sub tas-err" }, "下载失败：" + am.error) : null),
               h("div", { className: "tas-side" },
                 h("span", { className: "tas-badge" + (am.enabled ? " on" : "") }, aState),
