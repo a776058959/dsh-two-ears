@@ -472,15 +472,19 @@ def transcribe_hkomi(args, chunks, workdir, log):
         thr_h = max(-50.0, min(-30.0, noise + 0.30 * (speechp - noise)))
         gaps = silences_from_db(db, thr_h)
         mid_target = dur / 2.0
-        best = None
-        for ga, gb in gaps:
-            if gb - ga < SIL_MIN:
-                continue
-            m = (ga + gb) / 2.0
-            d = abs(m - mid_target)
-            if best is None or d < best[0]:
-                best = (d, m)
-        return None if best is None else best[1]
+        # prefer a real pause: >=2s first, then >=1s, then >=0.5s; hard midpoint only if none exists
+        for min_gap in (2.0, 1.0, 0.5):
+            best = None
+            for ga, gb in gaps:
+                if gb - ga < min_gap:
+                    continue
+                m = (ga + gb) / 2.0
+                d = abs(m - mid_target)
+                if best is None or d < best[0]:
+                    best = (d, m)
+            if best is not None:
+                return best[1]
+        return None
 
     def bisect_run(model, span_a, span_b, depth, tag):
         """Transcribe the span whole first; only if it truncates, split near the middle at a silent spot and recurse."""

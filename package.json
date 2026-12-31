@@ -1,6 +1,6 @@
 {
   "name": "dsh-two-ears",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "type": "module",
   "description": "dsh-two-ears：DSH 多引擎本地语音识别插件（TinyASR 多语言 + hKomi 日语，长音频自动静音切块与合并）。dshasr_transcribe 工具常驻，/dshasr 按会话放行（不改工具列表、不丢提示缓存）；设置页切换引擎、下载/删除/启用模型。",
   "exports": {
