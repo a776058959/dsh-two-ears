@@ -9,7 +9,7 @@ import { homedir, availableParallelism, tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { PACKS, PACK_BY_ID, SHARED, HKOMI_MODELS, HKOMI_BY_ID, ENGINES, HKOMI_BACKENDS } from "./catalog.js";
+import { PACKS, PACK_BY_ID, SHARED, HKOMI_MODELS, HKOMI_BY_ID, ENGINES, HKOMI_BACKENDS, ASMR_REPAIR } from "./catalog.js";
 
 export const ENGINE_IDS = ["tinyasr", "hkomi"];
 const HF_BASES = ["https://hf-mirror.com", "https://huggingface.co"];
@@ -17,7 +17,7 @@ const TINYASR_REPO_PATH = "/TelegramMessenger/TinyASR/resolve/main/models/";
 const CLI_NAME = process.platform === "win32" ? "tinyasr-cli.exe" : "tinyasr-cli";
 
 function defaultState() {
-  return { engine: "tinyasr", tinyasr: { enabled: [] }, hkomi: { active: null, backend: "auto" } };
+  return { engine: "tinyasr", tinyasr: { enabled: [] }, hkomi: { active: null, backend: "auto" }, asmr: { enabled: false } };
 }
 
 export function createTinyAsr(opts = {}) {
@@ -37,6 +37,9 @@ export function createTinyAsr(opts = {}) {
   }
   const modelsDir = join(dataDir, "models");
   const hkomiModelsDir = join(dataDir, "hkomi");
+  const asmrDir = join(dataDir, "asmr");
+  const asmrPylib = join(pkgDir, "bin", "asmr", "pylib");
+  const asmrReady = () => existsSync(join(asmrDir, "encoder.onnx")) && existsSync(join(asmrDir, "decoder.onnx")) && existsSync(join(asmrDir, "processor", "tokenizer.json"));
   const stateFile = join(dataDir, "state.json");
 
   /** @type {Map<string, {ratio:number, error:string|null, phase:string}>} */
@@ -61,6 +64,7 @@ export function createTinyAsr(opts = {}) {
       if (typeof raw.hkomi.active === "string" && HKOMI_BY_ID.has(raw.hkomi.active)) s.hkomi.active = raw.hkomi.active;
       if (HKOMI_BACKENDS.includes(raw.hkomi.backend)) s.hkomi.backend = raw.hkomi.backend;
     }
+    if (raw.asmr && typeof raw.asmr === "object") s.asmr.enabled = raw.asmr.enabled === true;
     if (ENGINE_IDS.includes(raw.engine)) s.engine = raw.engine;
     return s;
   }
@@ -246,6 +250,53 @@ export function createTinyAsr(opts = {}) {
     }
     saveState(state);
   }
+  // ── ASMR 防复读补写模型（hKomi 引擎页的可选补写包）──
+  function startAsmrDownload() {
+    if (asmrReady()) return;
+    const key = dkey("asmr", "repair");
+    const cur = downloads.get(key);
+    if (cur && !cur.error) return;
+    const ac = new AbortController();
+    controllers.set(key, ac);
+    const st = { ratio: 0, error: null, phase: "download" };
+    downloads.set(key, st);
+    (async () => {
+      try {
+        const total = ASMR_REPAIR.files.reduce((a, f) => a + f[2], 0);
+        let acc = 0;
+        for (const [src, dst, size] of ASMR_REPAIR.files) {
+          const dest = join(asmrDir, dst);
+          mkdirSync(dirname(dest), { recursive: true });
+          if (existsSync(dest) && (dst.endsWith(".onnx") === false || size < 10)) { acc += size; continue; }
+          const urls = HF_BASES.map((b) => b + "/" + ASMR_REPAIR.repo + "/resolve/main/" + src.split("/").map(encodeURIComponent).join("/"));
+          await downloadToFile(urls, dest, (p) => { st.ratio = (acc + p * size) / total; }, ac.signal);
+          acc += size;
+        }
+        downloads.delete(key); controllers.delete(key);
+      } catch (err) {
+        if (ac.signal.aborted) { downloads.delete(key); controllers.delete(key); }
+        else { st.error = String(err?.message || err).slice(0, 300); }
+      }
+    })();
+  }
+  async function cancelAsmr() {
+    const key = dkey("asmr", "repair");
+    const ac = controllers.get(key);
+    if (ac) { ac.abort(); controllers.delete(key); downloads.delete(key); }
+    for (const [, dst] of ASMR_REPAIR.files) await fsp.rm(join(asmrDir, dst) + ".part", { force: true }).catch(() => {});
+  }
+  async function deleteAsmr() {
+    await cancelAsmr();
+    rmSync(asmrDir, { recursive: true, force: true });
+    const state = loadState();
+    if (state.asmr.enabled) { state.asmr.enabled = false; saveState(state); }
+  }
+  function setAsmrEnabled(on) {
+    const state = loadState();
+    if (on && !asmrReady()) throw new Error("请先下载 ASMR 补写模型再开启");
+    state.asmr.enabled = on;
+    saveState(state);
+  }
   function setEngine(engine) {
     if (!ENGINE_IDS.includes(engine)) throw new Error("未知引擎: " + engine);
     const state = loadState();
@@ -291,7 +342,7 @@ export function createTinyAsr(opts = {}) {
       engine: state.engine,
       engines: [
         { id: "tinyasr", title: ENGINES.tinyasr.title, desc: ENGINES.tinyasr.desc, cliAvailable: existsSync(cliPath), vadInstalled: existsSync(vadPath()), packs },
-        { id: "hkomi", title: ENGINES.hkomi.title, desc: ENGINES.hkomi.desc, models, backend: state.hkomi.backend, runtime: { pythonAvailable: py.available, pythonPath: py.path, dllAvailable: existsSync(hkomiDll), cliAvailable: existsSync(hkomiCli) } },
+        { id: "hkomi", title: ENGINES.hkomi.title, desc: ENGINES.hkomi.desc, models, backend: state.hkomi.backend, asmr: (() => { const dl = downloads.get(dkey("asmr", "repair")); const ins = asmrReady(); return { id: ASMR_REPAIR.id, name: ASMR_REPAIR.name, desc: ASMR_REPAIR.desc, sizeMB: ASMR_REPAIR.sizeMB, installed: ins, enabled: ins && state.asmr.enabled, downloading: !!dl && !dl.error, progress: dl && !dl.error ? Math.round((dl.ratio || 0) * 100) : 0, error: dl && dl.error ? dl.error : null, runtimeAvailable: existsSync(join(asmrPylib, "onnxruntime")) }; })(), runtime: { pythonAvailable: py.available, pythonPath: py.path, dllAvailable: existsSync(hkomiDll), cliAvailable: existsSync(hkomiCli) } },
       ],
       ffmpegAvailable: ff.available, ffmpegPath: ff.path, dataDir, modelsDir, hkomiModelsDir,
     };
@@ -473,11 +524,11 @@ export function createTinyAsr(opts = {}) {
     if (parsed.partialChunks || parsed.droppedSegments) {
       lines.push("异常处理：截断块 " + parsed.partialChunks + " 个，丢弃异常段 " + parsed.droppedSegments + " 个（无词对齐或字符密度 >12 字/秒）");
     }
-    if (parsed.rechunkRetries) {
-      lines.push("缺口补转：截断块按二分法重转 " + parsed.rechunkRetries + " 次（先整块重转，仍截断则在中点附近找静音点一分为二重转，仍截断继续二分），时间轴按原绝对时间回填");
-    }
     if (parsed.retriedHoles) {
-      lines.push("缺口补转：截断缺口重试 " + parsed.retriedHoles + " 处（按静音切点再切小段），找回 " + (parsed.recoveredWords || 0) + " 词（按绝对偏移回填，不改动原有字幕时间轴）");
+      lines.push("缺口补转：截断缺口按静音切点再切小段重转 " + parsed.retriedHoles + " 处，找回 " + (parsed.recoveredWords || 0) + " 词（按绝对偏移回填，不改动原有字幕时间轴）");
+    }
+    if (parsed.asmrRepairs) {
+      lines.push("ASMR 防复读补写：修补截断缺口 " + parsed.asmrRepairs + " 处，补回 " + (parsed.asmrWords || 0) + " 段文本（时间轴按静音小段对齐）");
     }
     lines.push("已写入文件：");
     lines.push("  SRT: " + parsed.srt);
@@ -519,7 +570,8 @@ export function createTinyAsr(opts = {}) {
       const model = HKOMI_BY_ID.get(activeId);
       if (typeof args?.language === "string" && args.language.trim() !== "") lang = args.language.trim();
       engineArgs = ["--engine", "hkomi", "--model", hModelFile(activeId), "--backend", state.hkomi.backend];
-      info = { modelLabel: model.name + "（" + activeId + "）", backendLabel: state.hkomi.backend, lang };
+      if (state.asmr && state.asmr.enabled && asmrReady()) { engineArgs.push("--asmr-repair", "--asmr-dir", asmrDir, "--asmr-pylib", asmrPylib); }
+      info = { modelLabel: model.name + "（" + activeId + "）", backendLabel: state.hkomi.backend, lang, asmr: !!(state.asmr && state.asmr.enabled && asmrReady()) };
     } else {
       if (!existsSync(cliPath)) throw new Error("插件自带的 tinyasr-cli 可执行文件缺失：" + cliPath);
       const picked = pickLanguagePack(args?.language);
@@ -568,23 +620,27 @@ export function createTinyAsr(opts = {}) {
   function startDownload(engine, id) {
     if (engine === "tinyasr") return startTinyasrDownload(id);
     if (engine === "hkomi") return startHkomiDownload(id);
+    if (engine === "asmr") return startAsmrDownload();
     throw new Error("未知引擎: " + engine);
   }
   async function cancelDownload(engine, id) {
     if (engine === "tinyasr") return await cancelTinyasr(id);
     if (engine === "hkomi") return await cancelHkomi(id);
+    if (engine === "asmr") return await cancelAsmr();
     throw new Error("未知引擎: " + engine);
   }
   async function deletePack(engine, id) {
     if (engine === "tinyasr") return await deleteTinyasr(id);
     if (engine === "hkomi") return await deleteHkomi(id);
+    if (engine === "asmr") return await deleteAsmr();
     throw new Error("未知引擎: " + engine);
   }
   function setEnabled(engine, id, on) {
     if (engine === "tinyasr") return setTinyasrEnabled(id, on);
     if (engine === "hkomi") return setHkomiActive(id, on);
+    if (engine === "asmr") return setAsmrEnabled(on);
     throw new Error("未知引擎: " + engine);
   }
 
-  return { stateView, startDownload, cancelDownload, deletePack, setEnabled, setEngine, setBackend, transcribe, ensureVad, pickLanguagePack, resolvePython, cliPath, dataDir, modelsDir, hkomiModelsDir };
+  return { stateView, startDownload, cancelDownload, deletePack, setEnabled, setEngine, setBackend, transcribe, ensureVad, pickLanguagePack, resolvePython, cliPath, dataDir, modelsDir, hkomiModelsDir, asmrDir, asmrReady };
 }

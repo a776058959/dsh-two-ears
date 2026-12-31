@@ -209,6 +209,26 @@ window.__ModuleLoader__.load({
             bBtns,
             h("button", { className: "tas-btn", disabled: busy !== "", onClick: function () { act({ action: "state" }, "refresh"); } }, "刷新")),
           h("div", { className: "tas-list" }, mrows),
+          (function () {
+            var am = cur.asmr || {};
+            var aBusy = busy === "asmr:download" || busy === "asmr:cancel" || busy === "asmr:delete" || busy === "asmr:enable";
+            var aState = am.downloading ? "下载中 " + (am.progress || 0) + "%" : (am.installed ? (am.enabled ? "已开启" : "已下载") : "未下载");
+            var aSide;
+            if (am.downloading) aSide = h("button", { className: "tas-btn danger", disabled: busy !== "", onClick: function () { act({ action: "cancel", engine: "asmr", pack: "asmr-repair" }, "asmr:cancel"); } }, "取消");
+            else if (am.installed) aSide = h("button", { className: "tas-btn danger", disabled: busy !== "", onClick: function () { act({ action: "delete", engine: "asmr", pack: "asmr-repair" }, "asmr:delete"); } }, "删除");
+            else aSide = h("button", { className: "tas-btn", disabled: busy !== "", onClick: function () { act({ action: "download", engine: "asmr", pack: "asmr-repair" }, "asmr:download"); } }, busy === "asmr:download" ? "准备下载…" : "下载");
+            return h("div", { className: "tas-row", key: "asmr-repair" },
+              h("input", { type: "checkbox", className: "tas-check", checked: !!am.enabled, disabled: !am.installed || busy !== "", "aria-label": "启用 ASMR 防复读补写", onChange: function (ev) { act({ action: "enable", engine: "asmr", pack: "asmr-repair", enabled: ev.target.checked }, "asmr:enable"); } }),
+              h("div", { className: "tas-main" },
+                h("div", { className: "tas-name" }, am.name || "ASMR 防复读补写（ONNX W8）", h("span", { className: "tas-code" }, "asmr-repair")),
+                h("div", { className: "tas-sub" }, (am.desc || "") + " · 约 " + (am.sizeMB || 623) + " MB · onnxruntime " + (am.runtimeAvailable ? "已随插件提供" : "缺失")),
+                h("div", { className: "tas-sub" }, "作为 hKomi 的可选补写：开关打开 = hKomi 词级时间轴 + ASMR（no_repeat_ngram_size=5）补写复读/截断缺口；开关关闭 = 仅用 hKomi 缺口按静音切小段重转。"),
+                am.error ? h("div", { className: "tas-sub tas-err" }, "下载失败：" + am.error) : null),
+              h("div", { className: "tas-side" },
+                h("span", { className: "tas-badge" + (am.enabled ? " on" : "") }, aState),
+                h("span", { className: "tas-desc" }, "补写开关"),
+                aSide));
+          })(),
           h("div", { className: "tas-meta" }, "hKomi 模型来自 hKomi/hkomi-transcribe-{nano,pico}-ja-GGUF（hf-mirror 镜像，失败回退 huggingface.co），直接保存到 hkomi 目录。日语专用；实测 BC-160 上 Nano Q8_0 Vulkan 约 87× 实时、CPU 约 12× 实时。勾选即设为当前 hKomi 模型（单选）。Vulkan 后端需显卡驱动支持 Vulkan；auto 会自动选最佳设备，CPU 最慢但兼容。"));
       } else if (st) {
         panel = h("div", { className: "tas-desc" }, "未找到当前引擎的信息。");

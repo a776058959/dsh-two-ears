@@ -375,6 +375,19 @@ def transcribe_hkomi(args, chunks, workdir, log):
     RETRY_MAX = 45.0   # target max length of a re-transcribed gap piece
     RETRY_MIN = 8.0    # only gaps at least this long are worth retrying
     MAX_DEPTH = 4
+    asmr_repairs = 0
+    asmr_words = 0
+    asmr_engine = None
+    if getattr(args, "asmr_repair", False) and getattr(args, "asmr_dir", ""):
+        try:
+            if getattr(args, "asmr_pylib", ""):
+                sys.path.insert(0, args.asmr_pylib)
+            from asmr_hybrid import AsmrRepair
+            asmr_engine = AsmrRepair(args.asmr_dir, threads=args.threads)
+            log("ASMR repair engine ready: " + args.asmr_dir)
+        except Exception as e:
+            asmr_engine = None
+            log("ASMR repair unavailable, fallback to hKomi gap retry: " + str(e)[:200])
 
     def run_pcm(model, pcm):
         buf = np.ascontiguousarray(pcm, dtype=np.float32)
@@ -486,6 +499,70 @@ def transcribe_hkomi(args, chunks, workdir, log):
                 return best[1]
         return None
 
+    INTERJ = set("はぁふーんっちゅるぷくぱぴぺぽあいうえおー…、。,.!?！？ 　\n「」ぅゅょ")
+    def _asmr_pieces(text):
+        t = text.strip().strip(".… 　")
+        for sep in ("...", "…"):
+            t = t.replace(sep, "\n")
+        out = []
+        for line in t.split("\n"):
+            line = line.strip().strip("、 ")
+            if not line:
+                continue
+            cur = ""
+            for ch in line:
+                cur += ch
+                if ch in "。？！?!":
+                    out.append(cur.strip()); cur = ""
+            if cur.strip():
+                out.append(cur.strip())
+        return [p for p in out if any(ch not in INTERJ for ch in p)]
+
+    def asmr_repair_hole(h0, h1, tag):
+        nonlocal asmr_repairs, asmr_words, recovered_words
+        if asmr_engine is None:
+            return [], []
+        asmr_repairs += 1
+        pcm = pcm_from_file(h0, h1, tag)
+        dur = h1 - h0
+        gaps = []
+        nfull = (pcm.size // FRAME) * FRAME
+        if nfull >= FRAME * 5:
+            fr = pcm[:nfull].reshape(-1, FRAME).astype(np.float64)
+            db = 10.0 * np.log10((fr * fr).mean(axis=1) + 1e-12)
+            noise = float(np.percentile(db, 15)); speechp = float(np.percentile(db, 85))
+            thr_h = max(-50.0, min(-30.0, noise + 0.30 * (speechp - noise)))
+            gaps = silences_from_db(db, thr_h)
+        subs, subcuts, substatus = plan_chunks(dur, gaps, 12.0)
+        log(f"asmr repair span {h0:.1f}-{h1:.1f}s cuts={subcuts} status={substatus}")
+        all_words = []; all_segs = []
+        for k, (sa, sb) in enumerate(subs):
+            i0 = int(round(sa * SR)); i1 = int(round(sb * SR))
+            sub = pcm[i0:i1]
+            if sub.size < int(SR * 0.3):
+                continue
+            try:
+                text = asmr_engine.transcribe_pcm(sub, no_repeat=5, max_new=512)
+            except Exception as e:
+                log("asmr piece failed: " + str(e)[:160])
+                continue
+            pieces = _asmr_pieces(text)
+            if not pieces:
+                continue
+            totw = sum(max(1, len(p)) for p in pieces)
+            span = sb - sa
+            cur = h0 + sa
+            ws = []
+            for pc in pieces:
+                wlen = span * max(1, len(pc)) / totw
+                ws.append({"text": pc, "t0_ms": cur * 1000.0, "t1_ms": (cur + wlen) * 1000.0})
+                cur += wlen
+            all_segs.append({"text": "".join(p["text"] for p in ws), "t0_ms": ws[0]["t0_ms"], "t1_ms": ws[-1]["t1_ms"], "words": ws})
+            all_words.extend(ws)
+        asmr_words += len(all_words)
+        recovered_words += len(all_words)
+        return all_words, all_segs
+
     def bisect_run(model, span_a, span_b, depth, tag):
         """Transcribe the span whole first; only if it truncates, split near the middle at a silent spot and recurse."""
         nonlocal retried_holes, recovered_words
@@ -525,9 +602,18 @@ def transcribe_hkomi(args, chunks, workdir, log):
             words, good = collect(res, off)
             if partial:
                 partial_chunks += 1
-                rechunk_retries += 1
-                log(f"chunk {ci + 1}/{len(chunks)} partial -> bisect-retry this chunk alone [{a:.1f}-{b:.1f}s]")
-                words, good = bisect_run(model, a, b, 0, f"b{ci}")
+                holes = holes_of(good, a * 1000.0, b * 1000.0)
+                if asmr_engine is not None:
+                    log(f"chunk {ci + 1}/{len(chunks)} partial -> ASMR repair {len(holes)} hole(s) [{a:.1f}-{b:.1f}s]")
+                    for j, (h0, h1) in enumerate(holes):
+                        w2, s2 = asmr_repair_hole(h0, h1, f"a{ci}_{j}")
+                        words.extend(w2); good.extend(s2)
+                else:
+                    rechunk_retries += 0
+                    log(f"chunk {ci + 1}/{len(chunks)} partial -> hKomi gap retry {len(holes)} hole(s) [{a:.1f}-{b:.1f}s]")
+                    for j, (h0, h1) in enumerate(holes):
+                        w2, s2 = retry_hole(model, h0, h1, 1, f"h{ci}_{j}")
+                        words.extend(w2); good.extend(s2)
             records[ci] = {"words": words, "segs": good}
             log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] partial={partial} words={len(words)} segs={len(res.segments)}")
     for rec in records:
@@ -541,7 +627,7 @@ def transcribe_hkomi(args, chunks, workdir, log):
     for sg in segs:
         cues.extend(build_cues_hkomi_text(sg["text"], sg["words"]))
     log(f"retry summary: rechunkRetries={rechunk_retries} retriedHoles={retried_holes} recoveredWords={recovered_words}")
-    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words, "rechunkRetries": rechunk_retries}
+    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words, "rechunkRetries": rechunk_retries, "asmrRepairs": asmr_repairs, "asmrWords": asmr_words}
 
 def transcribe_tinyasr(args, chunks, workdir, log):
     words_all = []
@@ -585,6 +671,9 @@ def main():
     ap.add_argument("--txt", default="")
     ap.add_argument("--ffmpeg", default="ffmpeg")
     ap.add_argument("--ffprobe", default="ffprobe")
+    ap.add_argument("--asmr-repair", action="store_true")
+    ap.add_argument("--asmr-dir", default="")
+    ap.add_argument("--asmr-pylib", default="")
     args = ap.parse_args()
     t_start = time.time()
     def log(msg):
@@ -648,7 +737,7 @@ def main():
         out = {
             "ok": True, "engine": args.engine, "mode": mode, "duration": round(duration, 3),
             "chunks": len(chunks), "cuts": cuts, "cutStatus": statuses, "silenceThresholdDb": round(thr, 1), "silenceGaps": gaps_count,
-            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "rechunkRetries": stats.get("rechunkRetries", 0), "words": stats["words"],
+            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "rechunkRetries": stats.get("rechunkRetries", 0), "asmrRepairs": stats.get("asmrRepairs", 0), "asmrWords": stats.get("asmrWords", 0), "words": stats["words"],
             "cues": len(cues), "chars": sum(len(c["text"]) for c in cues), "text": "".join(c["text"] for c in cues),
             "srt": srt_out or "", "txt": txt_out or "",
             "elapsedMs": int((time.time() - t_start) * 1000),

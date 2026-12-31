@@ -54,6 +54,15 @@ node test/core.test.mjs
 
 需要本地有模型与 180 秒样例音频夹具（环境变量 `DSHASR_TEST_DATA`、`DSHASR_TEST_HKOMI`、`DSHASR_TEST_PCM`、`DSHASR_TEST_JOB` 可覆盖路径）；缺少夹具时测试会跳过。
 
+## ASMR 防复读补写（可选，v0.6.0）
+
+设置 → 「DSH ASR 语音识别」→ hKomi 引擎页底部有「ASMR 防复读补写（ONNX W8）」条目：可下载（约 623 MB，走 hf-mirror，失败回退 huggingface.co）、删除，并有补写开关。
+
+- **开关打开（混合流程）**：hKomi 正常段保留词级时间戳；hKomi 发生复读/512-token 截断时，保留已有结果，只把丢失的缺口按静音切点切成 ≤12 秒小段，用 ASMR ONNX 模型（lycs-selling-doors/cohere-transcribe-2.0-nano-ja-galgame-asmr，W8A32）在 CPU 上补写，解码时使用 no_repeat_ngram_size=5 防止复读。
+- **开关关闭（纯 hKomi）**：截断缺口由 hKomi 自己按静音切点切成 ≤45 秒小段重转（缺口补转，历史实测最全）。
+
+实现：`bin/hkomi/asmr_hybrid.py`（纯 numpy 特征提取 + onnxruntime 贪心解码 + n-gram 屏蔽）；onnxruntime 运行时随插件放在 `bin/asmr/pylib`（CPU）；ASMR 权重按需下载到 `$DSH_HOME/dshasr/asmr/`，不进仓库。权重许可：GPL-3.0 + 非商用（见源模型仓库）。
+
 ## License
 
 MIT（见 `LICENSE`）。内置的 transcribe.cpp 运行时与 TinyASR 语言包/程序遵循其各自许可，见 `bin/hkomi/licenses/` 及各上游项目。

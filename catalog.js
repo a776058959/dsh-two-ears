@@ -59,3 +59,17 @@ export const HKOMI_MODELS = [
   { id: "pico-q6_k", name: "Pico Q6_K（最轻量）", file: "hkomi-transcribe-pico-ja-Q6_K.gguf", repo: "hKomi/hkomi-transcribe-pico-ja-GGUF", sizeMB: 264, desc: "最小体积，适合低配机器" },
 ];
 export const HKOMI_BY_ID = new Map(HKOMI_MODELS.map((m) => [m.id, m]));
+
+// ASMR 防复读补写模型（hKomi 复读/截断缺口的 ONNX 补写，CPU 推理；GPL-3.0 非商用，仅权重按需下载不进仓库）。
+export const ASMR_REPAIR = {
+  id: "asmr-repair", name: "ASMR 防复读补写（ONNX W8）", repo: "lycs-selling-doors/cohere-transcribe-2.0-nano-ja-galgame-asmr", sizeMB: 623,
+  desc: "hKomi 复读/截断区间的 ASMR 补写模型（no_repeat_ngram_size=5）",
+  files: [
+    ["onnx/w8/encoder.onnx", "encoder.onnx", 507.6],
+    ["onnx/w8/decoder.onnx", "decoder.onnx", 145.2],
+    ["onnx/w8/manifest.json", "manifest.json", 0.01],
+    ["onnx/w8/processor/processor_config.json", "processor/processor_config.json", 0.01],
+    ["onnx/w8/processor/tokenizer.json", "processor/tokenizer.json", 1.82],
+    ["onnx/w8/processor/tokenizer_config.json", "processor/tokenizer_config.json", 0.01],
+  ],
+};
