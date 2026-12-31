@@ -473,6 +473,9 @@ export function createTinyAsr(opts = {}) {
     if (parsed.partialChunks || parsed.droppedSegments) {
       lines.push("异常处理：截断块 " + parsed.partialChunks + " 个，丢弃异常段 " + parsed.droppedSegments + " 个（无词对齐或字符密度 >12 字/秒）");
     }
+    if (parsed.retriedHoles) {
+      lines.push("缺口补转：截断缺口重试 " + parsed.retriedHoles + " 处（按静音切点再切小段），找回 " + (parsed.recoveredWords || 0) + " 词（按绝对偏移回填，不改动原有字幕时间轴）");
+    }
     lines.push("已写入文件：");
     lines.push("  SRT: " + parsed.srt);
     lines.push("  TXT: " + parsed.txt);

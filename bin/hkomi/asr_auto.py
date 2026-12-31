@@ -370,46 +370,117 @@ def transcribe_hkomi(args, chunks, workdir, log):
     words_total = 0
     partial_chunks = 0
     dropped = 0
+    retried_holes = 0
+    recovered_words = 0
+    RETRY_MAX = 45.0   # target max length of a re-transcribed gap piece
+    RETRY_MIN = 8.0    # only gaps at least this long are worth retrying
+    MAX_DEPTH = 4
+
+    def run_pcm(model, pcm):
+        buf = np.ascontiguousarray(pcm, dtype=np.float32)
+        arr = (ctypes.c_float * int(buf.size)).from_buffer_copy(buf.tobytes())
+        with model.session(n_threads=args.threads) as s:
+            try:
+                return s.run(arr, language=args.lang, timestamps="word"), False
+            except transcribe_cpp.OutputTruncated as te:
+                if te.partial_result is None:
+                    raise
+                return te.partial_result, True
+
+    def collect(res, off_ms):
+        nonlocal dropped
+        words = [{"text": w.text, "t0_ms": w.t0_ms + off_ms, "t1_ms": w.t1_ms + off_ms, "seg": int(w.seg_index)} for w in res.words]
+        byseg = {}
+        for w in words:
+            byseg.setdefault(w["seg"], []).append(w)
+        out = []
+        for si, sg in enumerate(res.segments):
+            stext = "".join(ch for ch in sg.text if not ch.isspace())
+            dur_s = max(0.001, (sg.t1_ms - sg.t0_ms) / 1000.0)
+            sw = byseg.get(si, [])
+            if not sw or (len(stext) / dur_s) > 12.0:
+                dropped += 1
+                continue
+            out.append({"text": sg.text, "t0_ms": float(sg.t0_ms + off_ms), "t1_ms": float(sg.t1_ms + off_ms), "words": [{"text": w["text"], "t0_ms": float(w["t0_ms"]), "t1_ms": float(w["t1_ms"])} for w in sw]})
+        return words, out
+
+    def pcm_from_file(span_a, span_b, tag):
+        pcmf = os.path.join(workdir, f"hk_{tag}.f32")
+        decode_chunk(args.ffmpeg, args.input, span_a, span_b - span_a, "f32le", pcmf)
+        raw = open(pcmf, "rb").read()
+        os.remove(pcmf)
+        n = min(len(raw) // 4, int(round((span_b - span_a) * SR)))
+        return np.frombuffer(raw[:n * 4], dtype="<f4").copy()
+
+    def holes_of(seglist, lo_ms, hi_ms):
+        cov = []
+        for sg in sorted(seglist, key=lambda x: x["t0_ms"]):
+            a0 = max(lo_ms, sg["t0_ms"]); b0 = min(hi_ms, sg["t1_ms"])
+            if b0 > a0:
+                cov.append((a0, b0))
+        holes = []; cur = lo_ms
+        for a0, b0 in cov:
+            if a0 - cur >= RETRY_MIN * 1000.0:
+                holes.append((cur / 1000.0, a0 / 1000.0))
+            cur = max(cur, b0)
+        if hi_ms - cur >= RETRY_MIN * 1000.0:
+            holes.append((cur / 1000.0, hi_ms / 1000.0))
+        return holes
+
+    def retry_hole(model, h0, h1, depth, tag):
+        nonlocal retried_holes, recovered_words
+        if depth > MAX_DEPTH or (h1 - h0) < RETRY_MIN:
+            return [], []
+        retried_holes += 1
+        pcm = pcm_from_file(h0, h1, tag)
+        dur = h1 - h0
+        gaps = []
+        nfull = (pcm.size // FRAME) * FRAME
+        if nfull >= FRAME * 10:
+            fr = pcm[:nfull].reshape(-1, FRAME).astype(np.float64)
+            db = 10.0 * np.log10((fr * fr).mean(axis=1) + 1e-12)
+            noise = float(np.percentile(db, 15)); speechp = float(np.percentile(db, 85))
+            thr_h = max(-50.0, min(-30.0, noise + 0.30 * (speechp - noise)))
+            gaps = silences_from_db(db, thr_h)
+        subs, subcuts, substatus = plan_chunks(dur, gaps, RETRY_MAX)
+        log(f"retry span {h0:.1f}-{h1:.1f}s depth={depth} cuts={subcuts} status={substatus}")
+        all_words = []; all_segs = []
+        for k, (sa, sb) in enumerate(subs):
+            i0 = int(round(sa * SR)); i1 = int(round(sb * SR))
+            sub = pcm[i0:i1]
+            if sub.size < 160:
+                continue
+            res, partial = run_pcm(model, sub)
+            w, sg_ok = collect(res, (h0 + sa) * 1000.0)
+            if partial:
+                for j, (x0, x1) in enumerate(holes_of(sg_ok, (h0 + sa) * 1000.0, (h0 + sb) * 1000.0)):
+                    w2, s2 = retry_hole(model, x0, x1, depth + 1, f"{tag}_{k}_{j}")
+                    all_words.extend(w2); all_segs.extend(s2)
+            all_words.extend(w); all_segs.extend(sg_ok)
+        recovered_words += len(all_words)
+        return all_words, all_segs
+
     with transcribe_cpp.Model(args.model, backend=args.backend) as model:
         for ci, (a, b) in enumerate(chunks):
-            pcmf = os.path.join(workdir, f"hk_{ci}.f32")
-            decode_chunk(args.ffmpeg, args.input, a, b - a, "f32le", pcmf)
-            raw = open(pcmf, "rb").read()
-            os.remove(pcmf)
-            n4 = len(raw) - (len(raw) % 4)
-            arr = (ctypes.c_float * (n4 // 4)).from_buffer_copy(raw[:n4])
-            partial = False
-            with model.session(n_threads=args.threads) as s:
-                try:
-                    res = s.run(arr, language=args.lang, timestamps="word")
-                except transcribe_cpp.OutputTruncated as te:
-                    res = te.partial_result
-                    if res is None:
-                        raise
-                    partial = True
+            pcm = pcm_from_file(a, b, str(ci))
+            res, partial = run_pcm(model, pcm)
             off = a * 1000.0
-            words = [{"text": w.text, "t0_ms": w.t0_ms + off, "t1_ms": w.t1_ms + off, "seg": int(w.seg_index)} for w in res.words]
-            for w in words:
-                words_list.append({"text": w["text"], "t0_ms": w["t0_ms"], "t1_ms": w["t1_ms"]})
+            words, good = collect(res, off)
             if partial:
                 partial_chunks += 1
-            byseg = {}
+                for j, (h0, h1) in enumerate(holes_of(good, a * 1000.0, b * 1000.0)):
+                    w2, s2 = retry_hole(model, h0, h1, 1, f"{ci}_h{j}")
+                    words.extend(w2); good.extend(s2)
             for w in words:
-                byseg.setdefault(w["seg"], []).append(w)
-            for si, sg in enumerate(res.segments):
-                stext = "".join(ch for ch in sg.text if not ch.isspace())
-                dur_s = max(0.001, (sg.t1_ms - sg.t0_ms) / 1000.0)
-                sw = byseg.get(si, [])
-                if not sw or (len(stext) / dur_s) > 12.0:
-                    dropped += 1
-                    continue
-                segs.append({"text": sg.text, "t0_ms": float(sg.t0_ms + off), "t1_ms": float(sg.t1_ms + off), "words": [{"text": w["text"], "t0_ms": float(w["t0_ms"]), "t1_ms": float(w["t1_ms"])} for w in sw]})
+                words_list.append({"text": w["text"], "t0_ms": w["t0_ms"], "t1_ms": w["t1_ms"]})
+            segs.extend(good)
             words_total += len(words)
             log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] partial={partial} words={len(words)} segs={len(res.segments)}")
     cues = []
     for sg in segs:
         cues.extend(build_cues_hkomi_text(sg["text"], sg["words"]))
-    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list}
+    log(f"retry summary: retriedHoles={retried_holes} recoveredWords={recovered_words}")
+    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list, "retriedHoles": retried_holes, "recoveredWords": recovered_words}
 
 def transcribe_tinyasr(args, chunks, workdir, log):
     words_all = []
@@ -516,7 +587,7 @@ def main():
         out = {
             "ok": True, "engine": args.engine, "mode": mode, "duration": round(duration, 3),
             "chunks": len(chunks), "cuts": cuts, "cutStatus": statuses, "silenceThresholdDb": round(thr, 1), "silenceGaps": gaps_count,
-            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "words": stats["words"],
+            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "retriedHoles": stats.get("retriedHoles", 0), "recoveredWords": stats.get("recoveredWords", 0), "words": stats["words"],
             "cues": len(cues), "chars": sum(len(c["text"]) for c in cues), "text": "".join(c["text"] for c in cues),
             "srt": srt_out or "", "txt": txt_out or "",
             "elapsedMs": int((time.time() - t_start) * 1000),
