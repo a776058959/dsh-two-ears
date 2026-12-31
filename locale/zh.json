@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH ASR 语音识别",
+    "description": "多引擎本地离线语音转文字：TinyASR（38 个多语言包，每包约 29–38MB）+ hKomi 日语（Nano/Pico GGUF，217–503MB，支持 Vulkan GPU 加速）。dshasr_transcribe 工具常驻可见，会话里发 /dshasr 放行当前会话调用（工具列表不变，不破坏提示缓存）；设置页切换引擎并下载、删除、启用模型；长音频自动静音切块并写成 SRT/TXT。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,4 @@
+# dsh-two-ears bundle patch：一个 loader entry 挂载「DSH ASR 语音识别」设置页、/dshasr 指令与常驻的转写工具（按会话放行）。
+- insert:
+    - id: dsh-two-ears
+      name: 'dsh-two-ears'

@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# Auto ASR pipeline (engine: hkomi | tinyasr): silence-aware chunking -> per-chunk ASR -> time-aligned SRT/TXT.
+# 固定流程：ffprobe 时长 -> 若超过 max-chunk 则分析能量找静音切点 -> 逐块转写 -> 时间轴加偏移 -> 句子切分/宽度/时长约束 -> SRT/TXT。
+import sys, os, json, time, math, argparse, ctypes, subprocess, tempfile, difflib, re, shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "pylib"))
+if "TRANSCRIBE_LIBRARY" not in os.environ:
+    os.environ["TRANSCRIBE_LIBRARY"] = os.path.join(HERE, "transcribe.dll")
+
+import numpy as np
+
+SR = 16000
+FRAME = 1600  # 100 ms
+SIL_MIN = 0.30  # minimal silence gap duration (s)
+CUE_MAX_W = 64
+LINE_MAX_W = 32
+CUE_MAX_DUR = 6.0
+CUE_MIN_DUR = 0.7
+
+def is_full(ch):
+    c = ord(ch)
+    return c >= 0x2E80 or (0xFF00 <= c <= 0xFF60) or (0xFFE0 <= c <= 0xFFE6)
+
+def w_of(s):
+    return sum(2 if is_full(c) else 1 for c in s)
+
+def trim_text(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+def normalize(t):
+    t = re.sub(r"\s+", " ", str(t)).strip()
+    t = t.replace("。.", "。").replace("！.", "！").replace("？.", "？")
+    t = t.replace("。 .", "。").replace("！ .", "！").replace("？ .", "？")
+    t = re.sub(r"([ぁ-んァ-ヶ一-龯])\.(?=\s|$)", r"\1。", t)
+    return t.strip()
+
+def char_map(text, words):
+    W = "".join(w["text"] for w in words)
+    sm = difflib.SequenceMatcher(None, text, W, autojunk=False)
+    m = [-1] * len(text)
+    for a, b, n in sm.get_matching_blocks():
+        for k in range(n):
+            m[a + k] = b + k
+    idx_of = []
+    for wi, w in enumerate(words):
+        idx_of += [wi] * len(w["text"])
+    return [idx_of[j] if 0 <= j < len(idx_of) else -1 for j in m]
+
+def span_time(a, b, cmap, words):
+    i = a
+    while i < b and cmap[i] < 0:
+        i += 1
+    if i >= b:
+        return None
+    t0 = words[cmap[i]]["t0_ms"]
+    j = b - 1
+    while j >= a and cmap[j] < 0:
+        j -= 1
+    t1 = words[cmap[j]]["t1_ms"] if j >= a else t0 + 50
+    if t1 <= t0:
+        t1 = t0 + 60
+    return t0, t1
+
+def split_span(text, a, b, n):
+    s = text[a:b]
+    L = len(s)
+    if n <= 1 or L <= 1:
+        return [(a, b)]
+    n = min(n, L)
+    out = []
+    cur = 0
+    for k in range(1, n):
+        if cur >= L - 1:
+            break
+        target = w_of(s[cur:]) / max(1, n - k + 1)
+        w = 0
+        cut = cur + 1
+        for i in range(cur, L):
+            w += 2 if is_full(s[i]) else 1
+            if w >= target and i > cur:
+                cut = i + 1
+                break
+        cut = min(max(cut, cur + 1), L - 1)
+        best = cut
+        for d in range(0, 4):
+            for j in (cut - d, cut + d):
+                if cur < j < L and s[j - 1] in "、，,。．.・ 」）":
+                    best = j
+                    break
+            if best != cut:
+                break
+        best = min(max(best, cur + 1), L - 1)
+        out.append((a + cur, a + best))
+        cur = best
+    if cur < L:
+        out.append((a + cur, b))
+    return out
+
+def build_cues_hkomi_text(text, words):
+    # text: segment text (punctuated); words: [{'text','t0_ms','t1_ms'}]
+    text = "".join(ch for ch in text if not ch.isspace())
+    if not text or not words:
+        return []
+    cmap = char_map(text, words)
+    spans = []
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "。！？!?":
+            spans.append((start, i + 1))
+            start = i + 1
+    if start < len(text):
+        spans.append((start, len(text)))
+    parts = []
+    for a, b in spans:
+        if text[a:b].strip() == "":
+            continue
+        t = span_time(a, b, cmap, words)
+        if t is None:
+            continue
+        dur = (t[1] - t[0]) / 1000.0
+        w = w_of(text[a:b])
+        n = max(1, math.ceil(w / CUE_MAX_W), math.ceil(dur / CUE_MAX_DUR))
+        if n == 1:
+            parts.append([a, b, t[0], t[1]])
+        else:
+            for k, (pa, pb) in enumerate(split_span(text, a, b, n)):
+                st = span_time(pa, pb, cmap, words)
+                if st is None:
+                    st = (t[0] + (t[1] - t[0]) * k / n, t[0] + (t[1] - t[0]) * (k + 1) / n)
+                parts.append([pa, pb, st[0], st[1]])
+    cues = []
+    cur = None
+    for a, b, t0, t1 in parts:
+        if cur is not None and w_of(text[cur[0]:cur[1]] + text[a:b]) <= CUE_MAX_W and (t1 - cur[2]) <= CUE_MAX_DUR * 1000 and (t0 - cur[3]) <= 600:
+            cur[1] = b
+            cur[3] = max(cur[3], t1)
+        else:
+            if cur is not None:
+                cues.append(cur)
+            cur = [a, b, t0, t1]
+    if cur is not None:
+        cues.append(cur)
+    return [{"t0_ms": float(c[2]), "t1_ms": float(c[3]), "text": text[c[0]:c[1]]} for c in cues]
+
+def build_cues_tinyasr(raw_words):
+    # raw_words: [{'text','start','end'}] seconds (absolute)
+    parts = []
+    for w in raw_words:
+        text = normalize(w.get("text", ""))
+        if text == "":
+            continue
+        dur = max(0.05, float(w["end"]) - float(w["start"]))
+        sents = [trim_text(s) for s in re.split(r"(?<=[。！？!?])", text) if trim_text(s)]
+        if not sents:
+            continue
+        ws = [max(1, w_of(s)) for s in sents]
+        tot = sum(ws)
+        acc = 0.0
+        for s, sw in zip(sents, ws):
+            s0 = w["start"] + dur * acc / tot
+            acc += sw
+            s1 = w["start"] + dur * acc / tot
+            sdur = max(0.05, s1 - s0)
+            n = max(1, math.ceil(w_of(s) / CUE_MAX_W), math.ceil(sdur / CUE_MAX_DUR))
+            if n == 1:
+                parts.append((s0 * 1000.0, s1 * 1000.0, s))
+            else:
+                subs = split_span(s, 0, len(s), n)
+                sws = [max(1, w_of(s[a:b])) for a, b in subs]
+                stot = sum(sws)
+                a2 = 0.0
+                for (a, b), wgt in zip(subs, sws):
+                    p0 = s0 + (s1 - s0) * a2 / stot
+                    a2 += wgt
+                    p1 = s0 + (s1 - s0) * a2 / stot
+                    if s[a:b].strip():
+                        parts.append((p0 * 1000.0, p1 * 1000.0, s[a:b].strip()))
+    # greedy merge into cues (short parts, small gap, same limits)
+    cues = []
+    cur = None
+    for t0, t1, t in parts:
+        if cur is not None and w_of(cur["text"] + t) <= CUE_MAX_W and (t1 - cur["t0_ms"]) <= CUE_MAX_DUR * 1000 and (t0 - cur["t1_ms"]) <= 600:
+            cur["text"] += t
+            cur["t1_ms"] = max(cur["t1_ms"], t1)
+        else:
+            if cur is not None:
+                cues.append(cur)
+            cur = {"t0_ms": float(t0), "t1_ms": float(t1), "text": t}
+    if cur is not None:
+        cues.append(cur)
+    return cues
+
+def wrap_cue(text):
+    text = text.strip()
+    if w_of(text) <= LINE_MAX_W:
+        return [text]
+    chars = list(text)
+    pref = [0]
+    for ch in chars:
+        pref.append(pref[-1] + (2 if is_full(ch) else 1))
+    total = pref[-1]
+    cand = [c for c in range(1, len(chars)) if pref[c] <= LINE_MAX_W and total - pref[c] <= LINE_MAX_W]
+    if not cand:
+        c = 1
+        for i in range(1, len(chars)):
+            if pref[i] <= LINE_MAX_W:
+                c = i
+            else:
+                break
+        return [chars_first(chars, 0, c), chars_first(chars, c, len(chars))]
+    best = -1
+    for c in cand:
+        if chars[c - 1] in "、，,。．.！？!?）」』":
+            best = c
+            break
+    if best < 0:
+        best = min(cand, key=lambda c: abs(pref[c] - total / 2.0))
+    return [chars_first(chars, 0, best), chars_first(chars, best, len(chars))]
+
+def chars_first(chars, a, b):
+    return "".join(chars[a:b]).strip()
+
+def ts_srt(ms):
+    ms = max(0, int(round(ms)))
+    h = ms // 3600000
+    m = ms % 3600000 // 60000
+    s = ms % 60000 // 1000
+    mm = ms % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{mm:03d}"
+
+def finalize_cues(cues):
+    cues = [c for c in cues if c["text"].strip() != ""]
+    cues.sort(key=lambda c: c["t0_ms"])
+    fixed = []
+    for c in cues:
+        dur = (c["t1_ms"] - c["t0_ms"]) / 1000.0
+        n = max(1, math.ceil(w_of(c["text"]) / CUE_MAX_W), math.ceil(dur / CUE_MAX_DUR))
+        if n <= 1:
+            fixed.append(c)
+            continue
+        subs = split_span(c["text"], 0, len(c["text"]), n)
+        sw = [max(1, w_of(c["text"][a:b])) for a, b in subs]
+        tot = sum(sw)
+        acc = 0.0
+        D = c["t1_ms"] - c["t0_ms"]
+        for (a, b), wgt in zip(subs, sw):
+            t0 = c["t0_ms"] + D * acc / tot
+            acc += wgt
+            t1 = c["t0_ms"] + D * acc / tot
+            fixed.append({"t0_ms": t0, "t1_ms": t1, "text": c["text"][a:b]})
+    for c in fixed:
+        if (c["t1_ms"] - c["t0_ms"]) / 1000.0 > CUE_MAX_DUR and len(c["text"]) <= 8:
+            c["t1_ms"] = c["t0_ms"] + max(1.0, min(3.0, len(c["text"]) * 0.5)) * 1000.0
+    prev = -1.0
+    for c in fixed:
+        if c["t0_ms"] < prev + 5:
+            c["t0_ms"] = prev + 5
+        if c["t1_ms"] <= c["t0_ms"]:
+            c["t1_ms"] = c["t0_ms"] + 100
+        prev = c["t1_ms"]
+    return fixed
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+
+def ffprobe_duration(ffprobe, input_path):
+    r = run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", input_path])
+    try:
+        return float(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    except Exception:
+        raise RuntimeError("ffprobe failed: " + r.stderr.decode("utf-8", "replace")[-300:])
+
+def decode_chunk(ffmpeg, input_path, a, dur, fmt, out_path):
+    r = run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{a:.3f}", "-t", f"{dur:.3f}", "-i", input_path, "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", fmt, out_path])
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg decode failed: " + r.stderr.decode("utf-8", "replace")[-300:])
+
+def analyze_energy(ffmpeg, input_path):
+    p = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", input_path, "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    dbs = []
+    leftover = np.empty(0, dtype=np.float32)
+    while True:
+        raw = p.stdout.read(SR * 2 * 5)
+        if not raw:
+            break
+        if len(raw) % 2:
+            raw = raw[:-1]
+        a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        if leftover.size:
+            a = np.concatenate([leftover, a])
+        nfull = (a.size // FRAME) * FRAME
+        if nfull:
+            fr = a[:nfull].reshape(-1, FRAME)
+            dbs.append(10.0 * np.log10((fr * fr).mean(axis=1) + 1e-12))
+        leftover = a[nfull:]
+    p.wait()
+    if not dbs:
+        return np.array([], dtype=np.float32), -50.0
+    db = np.concatenate(dbs)
+    noise = float(np.percentile(db, 15))
+    speechp = float(np.percentile(db, 85))
+    thr = max(-50.0, min(-30.0, noise + 0.30 * (speechp - noise)))
+    return db, thr
+
+def silences_from_db(db, thr):
+    silent = db < thr
+    gaps = []
+    i = 0
+    n = len(silent)
+    while i < n:
+        if silent[i]:
+            j = i
+            while j < n and silent[j]:
+                j += 1
+            if (j - i) * 0.1 >= SIL_MIN:
+                gaps.append((i * 0.1, j * 0.1))
+            i = j
+        else:
+            i += 1
+    return gaps
+
+def plan_chunks(duration, gaps, max_chunk):
+    cuts = []
+    statuses = []
+    pos = 0.0
+    while duration - pos > max_chunk + 0.5:
+        hi = pos + max_chunk
+        lo = pos + max_chunk * 0.5
+        best = None
+        for a, b in gaps:
+            c0 = max(a, lo)
+            c1 = min(b, hi)
+            if c1 - c0 >= 0.2:
+                mid = (c0 + c1) / 2.0
+                if best is None or mid > best:
+                    best = mid
+        status = "silence"
+        if best is None:
+            lo2 = pos + max(20.0, max_chunk * 0.25)
+            cands = []
+            for a, b in gaps:
+                c0 = max(a, lo2)
+                c1 = min(b, hi)
+                if c1 - c0 >= 0.15:
+                    cands.append((c1 - c0, (c0 + c1) / 2.0))
+            if cands:
+                best = max(cands)[1]
+                status = "silence_shortened"
+            else:
+                best = hi
+                status = "fallback_hard"
+        cuts.append(round(best, 3))
+        statuses.append(status)
+        pos = best
+    chunks = []
+    prev = 0.0
+    for c in cuts:
+        chunks.append((prev, c))
+        prev = c
+    if duration - prev > 0.05:
+        chunks.append((prev, duration))
+    return chunks, cuts, statuses
+
+def transcribe_hkomi(args, chunks, workdir, log):
+    import transcribe_cpp
+    segs = []
+    words_list = []
+    words_total = 0
+    partial_chunks = 0
+    dropped = 0
+    with transcribe_cpp.Model(args.model, backend=args.backend) as model:
+        for ci, (a, b) in enumerate(chunks):
+            pcmf = os.path.join(workdir, f"hk_{ci}.f32")
+            decode_chunk(args.ffmpeg, args.input, a, b - a, "f32le", pcmf)
+            raw = open(pcmf, "rb").read()
+            os.remove(pcmf)
+            n4 = len(raw) - (len(raw) % 4)
+            arr = (ctypes.c_float * (n4 // 4)).from_buffer_copy(raw[:n4])
+            partial = False
+            with model.session(n_threads=args.threads) as s:
+                try:
+                    res = s.run(arr, language=args.lang, timestamps="word")
+                except transcribe_cpp.OutputTruncated as te:
+                    res = te.partial_result
+                    if res is None:
+                        raise
+                    partial = True
+            off = a * 1000.0
+            words = [{"text": w.text, "t0_ms": w.t0_ms + off, "t1_ms": w.t1_ms + off, "seg": int(w.seg_index)} for w in res.words]
+            for w in words:
+                words_list.append({"text": w["text"], "t0_ms": w["t0_ms"], "t1_ms": w["t1_ms"]})
+            if partial:
+                partial_chunks += 1
+            byseg = {}
+            for w in words:
+                byseg.setdefault(w["seg"], []).append(w)
+            for si, sg in enumerate(res.segments):
+                stext = "".join(ch for ch in sg.text if not ch.isspace())
+                dur_s = max(0.001, (sg.t1_ms - sg.t0_ms) / 1000.0)
+                sw = byseg.get(si, [])
+                if not sw or (len(stext) / dur_s) > 12.0:
+                    dropped += 1
+                    continue
+                segs.append({"text": sg.text, "t0_ms": float(sg.t0_ms + off), "t1_ms": float(sg.t1_ms + off), "words": [{"text": w["text"], "t0_ms": float(w["t0_ms"]), "t1_ms": float(w["t1_ms"])} for w in sw]})
+            words_total += len(words)
+            log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] partial={partial} words={len(words)} segs={len(res.segments)}")
+    cues = []
+    for sg in segs:
+        cues.extend(build_cues_hkomi_text(sg["text"], sg["words"]))
+    return cues, {"partialChunks": partial_chunks, "droppedSegments": dropped, "words": words_total, "segments": len(segs), "wordList": words_list}
+
+def transcribe_tinyasr(args, chunks, workdir, log):
+    words_all = []
+    for ci, (a, b) in enumerate(chunks):
+        pcmf = os.path.join(workdir, f"ta_{ci}.pcm")
+        decode_chunk(args.ffmpeg, args.input, a, b - a, "s16le", pcmf)
+        r = run([args.cli, "transcribe", "--model", args.model, "--vad", args.vad, "--lang", args.lang, "--threads", str(args.threads), "--pcm", pcmf])
+        try:
+            os.remove(pcmf)
+        except OSError:
+            pass
+        out = r.stdout.decode("utf-8", "replace").strip().splitlines()
+        parsed = None
+        if out:
+            try:
+                parsed = json.loads(out[-1])
+            except Exception:
+                parsed = None
+        if r.returncode != 0 or not parsed or not parsed.get("ok"):
+            err = (parsed or {}).get("error") or r.stderr.decode("utf-8", "replace")[-300:]
+            raise RuntimeError("tinyasr-cli failed (exit %s): %s" % (r.returncode, err))
+        ws = parsed.get("words", [])
+        for w in ws:
+            words_all.append({"text": w["text"], "start": float(w["start"]) + a, "end": float(w["end"]) + a})
+        log(f"chunk {ci + 1}/{len(chunks)} [{a:.1f}-{b:.1f}s] words={len(ws)}")
+    cues = build_cues_tinyasr(words_all)
+    return cues, {"partialChunks": 0, "droppedSegments": 0, "words": len(words_all), "segments": 0, "wordList": [{"text": w["text"], "t0_ms": w["start"] * 1000.0, "t1_ms": w["end"] * 1000.0} for w in words_all]}
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", choices=["hkomi", "tinyasr"], required=True)
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--lang", default="ja")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--backend", default="auto")
+    ap.add_argument("--vad", default="")
+    ap.add_argument("--cli", default="")
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--max-chunk", type=float, default=540.0)
+    ap.add_argument("--srt", default="")
+    ap.add_argument("--txt", default="")
+    ap.add_argument("--ffmpeg", default="ffmpeg")
+    ap.add_argument("--ffprobe", default="ffprobe")
+    args = ap.parse_args()
+    t_start = time.time()
+    def log(msg):
+        print("[auto] " + msg, file=sys.stderr, flush=True)
+
+    def emit(obj):
+        sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+    try:
+        if not os.path.isfile(args.input):
+            raise RuntimeError("input not found: " + args.input)
+        duration = ffprobe_duration(args.ffprobe, args.input)
+        if duration <= 0:
+            raise RuntimeError("invalid duration from ffprobe")
+        max_chunk = max(10.0, float(args.max_chunk))
+        if duration <= max_chunk + 0.5:
+            chunks = [(0.0, duration)]
+            cuts = []
+            statuses = []
+            gaps_count = 0
+            thr = 0.0
+            db_n = 0
+        else:
+            db, thr = analyze_energy(args.ffmpeg, args.input)
+            db_n = int(len(db))
+            gaps = silences_from_db(db, thr)
+            gaps_count = len(gaps)
+            chunks, cuts, statuses = plan_chunks(duration, gaps, max_chunk)
+        log(f"duration={duration:.1f}s chunks={len(chunks)} cuts={cuts} statuses={statuses} silenceGaps={gaps_count} thr={thr:.1f}")
+        workdir = tempfile.mkdtemp(prefix="dsh-two-ears-")
+        try:
+            if args.engine == "hkomi":
+                cues, stats = transcribe_hkomi(args, chunks, workdir, log)
+            else:
+                cues, stats = transcribe_tinyasr(args, chunks, workdir, log)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        cues = finalize_cues(cues)
+        mode = "chunked" if len(chunks) > 1 else "direct"
+        srt_out = args.srt
+        txt_out = args.txt
+        if srt_out:
+            out_lines = []
+            for k, c in enumerate(cues, 1):
+                out_lines.append(str(k))
+                out_lines.append(ts_srt(c["t0_ms"]) + " --> " + ts_srt(c["t1_ms"]))
+                for ln in wrap_cue(c["text"]):
+                    if ln:
+                        out_lines.append(ln)
+                out_lines.append("")
+            d = os.path.dirname(os.path.abspath(srt_out))
+            os.makedirs(d, exist_ok=True)
+            with open(srt_out, "w", encoding="utf-8-sig", newline="") as f:
+                f.write("\r\n".join(out_lines))
+        if txt_out:
+            d = os.path.dirname(os.path.abspath(txt_out))
+            os.makedirs(d, exist_ok=True)
+            with open(txt_out, "w", encoding="utf-8-sig", newline="") as f:
+                f.write("\r\n".join(c["text"] for c in cues))
+        out = {
+            "ok": True, "engine": args.engine, "mode": mode, "duration": round(duration, 3),
+            "chunks": len(chunks), "cuts": cuts, "cutStatus": statuses, "silenceThresholdDb": round(thr, 1), "silenceGaps": gaps_count,
+            "partialChunks": stats["partialChunks"], "droppedSegments": stats["droppedSegments"], "words": stats["words"],
+            "cues": len(cues), "chars": sum(len(c["text"]) for c in cues), "text": "".join(c["text"] for c in cues),
+            "srt": srt_out or "", "txt": txt_out or "",
+            "elapsedMs": int((time.time() - t_start) * 1000),
+        }
+        if len(chunks) == 1 and stats.get("wordList"):
+            out["wordList"] = [{"text": w["text"], "t0_ms": round(w["t0_ms"], 1), "t1_ms": round(w["t1_ms"], 1)} for w in stats["wordList"]]
+        emit(out)
+    except Exception as e:
+        emit({"ok": False, "error": (type(e).__name__ + ": " + str(e))[:600]})
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH ASR speech recognition",
+    "description": "Multi-engine offline speech-to-text: TinyASR (38 language packs, ~29–38MB each) and hKomi Japanese (Nano/Pico GGUF, 217–503MB, Vulkan GPU acceleration). dshasr_transcribe is always visible; /dshasr arms the current session (the tool list stays unchanged, preserving prompt cache). The settings page switches engines and downloads, deletes or enables models; long audio is auto-split at silence and written to SRT/TXT.",
+    "detail": "docs/DETAIL.md"
+  }
+}

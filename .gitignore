@@ -1,0 +1,15 @@
+node_modules/
+*.tmp
+*.part
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+# model weights are downloaded at runtime via Settings, never committed
+*.gguf
+*.tzf
+*.onnx
+/models/
+/hkomi/
+*.safetensors

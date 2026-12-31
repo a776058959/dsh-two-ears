@@ -1,0 +1,60 @@
+{
+  "name": "dsh-two-ears",
+  "version": "0.5.0",
+  "type": "module",
+  "description": "dsh-two-ears：DSH 多引擎本地语音识别插件（TinyASR 多语言 + hKomi 日语，长音频自动静音切块与合并）。dshasr_transcribe 工具常驻，/dshasr 按会话放行（不改工具列表、不丢提示缓存）；设置页切换引擎、下载/删除/启用模型。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "core.js",
+    "catalog.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "bin",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-tools": "^0.4.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.4.0-rc.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/a776058959/dsh-two-ears.git"
+  },
+  "homepage": "https://github.com/a776058959/dsh-two-ears#readme",
+  "bugs": {
+    "url": "https://github.com/a776058959/dsh-two-ears/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "asr",
+    "speech-to-text",
+    "transcription",
+    "subtitle",
+    "whisper-alternative",
+    "tinyasr",
+    "hkomi",
+    "vulkan"
+  ]
+}
